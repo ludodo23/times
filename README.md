@@ -1,12 +1,4 @@
-# times
-
-## Project assets
-
-| Asset | Preview |
-| --- | --- |
-| Logo | ![times logo](assets/logo.png) |
-| Wordmark | ![times wordmark](assets/wordmark.png) |
-| Icon | ![times icon](assets/icon.png) |
+<img src="assets/wordmark.png" alt="Orbit wordmark">
 
 ## Generate the documentation
 
