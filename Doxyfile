@@ -1,0 +1,12 @@
+# Run from the project root: doxygen Doxyfile
+PROJECT_NAME           = times
+OUTPUT_DIRECTORY       = build
+INPUT                  = README.md include/time_scales.hpp
+USE_MDFILE_AS_MAINPAGE = README.md
+IMAGE_PATH             = assets
+EXTRACT_ALL            = YES
+GENERATE_HTML          = YES
+HTML_OUTPUT            = times-docs
+GENERATE_LATEX         = NO
+HAVE_DOT               = NO
+QUIET                  = YES
