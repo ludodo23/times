@@ -179,7 +179,7 @@ struct JulianDate {
 
     /// Fraction de jour dans [0, 1)
     double day_fraction() const noexcept {
-        double f = std::fmod(jd2 + 0.5, 1.0);   // décale à minuit
+        double f = std::fmod(std::fmod(jd1, 1.0) + std::fmod(jd2, 1.0) + 0.5, 1.0);   // décale à minuit
         return f < 0.0 ? f + 1.0 : f;
     }
 
@@ -201,9 +201,12 @@ struct JulianDate {
 
     /// Normalise : jd1 = entier, jd2 ∈ [0, 1)
     JulianDate normalized() const noexcept {
-        double ip; double fp = std::modf(jd1 + jd2, &ip);
-        if (fp < 0.0) { ip -= 1.0; fp += 1.0; }
-        return { ip, fp };
+        double i1, i2;
+        const double f1 = std::modf(jd1, &i1);
+        const double f2 = std::modf(jd2, &i2);
+        const double f = f1 + f2;
+        const double carry = std::floor(f);
+        return { i1 + i2 + carry, f - carry };
     }
 
     std::string to_string() const {
