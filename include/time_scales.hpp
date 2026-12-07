@@ -312,15 +312,11 @@ inline JulianDate calendar_to_jd(const CalendarDate& c) {
     if (M <= 2) { Y -= 1; M += 12; }
     int A = Y / 100;
     int B = 2 - A + A / 4;
-    double day_frac = c.day
-                    + c.hour   / 24.0
-                    + c.minute / 1440.0
-                    + c.second / SEC_PER_DAY;
-    double jd = std::floor(365.25  * (Y + 4716))
-              + std::floor(30.6001 * (M + 1))
-              + day_frac + B - 1524.5;
-    double ip; double fp = std::modf(jd, &ip);
-    return { ip, fp };
+    const double midnight = std::floor(365.25 * (Y + 4716))
+                          + std::floor(30.6001 * (M + 1))
+                          + c.day + B - 1524.5;
+    const double seconds = c.hour * 3600.0 + c.minute * 60.0 + c.second;
+    return { midnight, seconds / SEC_PER_DAY };
 }
 
 inline JulianDate calendar_to_jd(int year, int month, int day,
@@ -332,9 +328,13 @@ inline JulianDate calendar_to_jd(int year, int month, int day,
  * Algorithme : Meeus, ch. 7.
  */
 inline CalendarDate jd_to_calendar(const JulianDate& jd) {
-    double jd_val = jd.jd1 + jd.jd2 + 0.5;
-    double Z, F;
-    F = std::modf(jd_val, &Z);
+    double i1, i2;
+    const double f1 = std::modf(jd.jd1, &i1);
+    const double f2 = std::modf(jd.jd2, &i2);
+    const double fraction = f1 + f2 + 0.5;
+    const double carry = std::floor(fraction);
+    const double Z = i1 + i2 + carry;
+    const double F = fraction - carry;
 
     double A;
     if (Z < 2299161.0) {
@@ -348,9 +348,8 @@ inline CalendarDate jd_to_calendar(const JulianDate& jd) {
     double D = std::floor(365.25 * C);
     double E = std::floor((B - D) / 30.6001);
 
-    double day_frac = B - D - std::floor(30.6001 * E) + F;
-    int day   = static_cast<int>(day_frac);
-    double tf = (day_frac - day) * SEC_PER_DAY;
+    int day = static_cast<int>(B - D - std::floor(30.6001 * E));
+    double tf = F * SEC_PER_DAY;
 
     int month = (E < 14) ? static_cast<int>(E - 1) : static_cast<int>(E - 13);
     int year  = (month > 2) ? static_cast<int>(C - 4716) : static_cast<int>(C - 4715);
