@@ -145,3 +145,14 @@ TEST_CASE("High precision fractional seconds", "[precision]")
 
     REQUIRE(cal.second == Catch::Approx(0.123456789).epsilon(1e-12));
 }
+TEST_CASE("Split Julian date normalization retains sub-microsecond offsets", "[jd][regression]") {
+    const JulianDate jd{2451545.0, 1e-12};
+    const auto n = jd.normalized();
+    CHECK(n.jd1 == jd.jd1);
+    CHECK(n.jd2 == jd.jd2);
+    const JulianDate midnight{2451544.5, 0.0};
+    CHECK(midnight.day_fraction() == 0.0);
+    const JulianDate negative{2451545.0, -0.25};
+    CHECK(negative.normalized().jd1 == 2451544.0);
+    CHECK(negative.normalized().jd2 == 0.75);
+}
