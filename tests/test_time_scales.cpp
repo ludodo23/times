@@ -145,3 +145,13 @@ TEST_CASE("High precision fractional seconds", "[precision]")
 
     REQUIRE(cal.second == Catch::Approx(0.123456789).epsilon(1e-12));
 }
+TEST_CASE("Calendar conversion preserves fractional seconds", "[calendar][regression]") {
+    const auto a = calendar_to_jd(2000, 1, 1, 0, 0, 0.0);
+    const auto b = calendar_to_jd(2000, 1, 1, 0, 0, 1e-7);
+    CHECK(b.diff_seconds(a) == Catch::Approx(1e-7).margin(1e-10));
+    const auto c = jd_to_calendar(b);
+    CHECK(c.day == 1);
+    CHECK(c.hour == 0);
+    CHECK(c.minute == 0);
+    CHECK(c.second == Catch::Approx(1e-7).margin(1e-10));
+}
