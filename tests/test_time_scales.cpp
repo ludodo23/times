@@ -156,3 +156,14 @@ TEST_CASE("Split Julian date normalization retains sub-microsecond offsets", "[j
     CHECK(negative.normalized().jd1 == 2451544.0);
     CHECK(negative.normalized().jd2 == 0.75);
 }
+
+TEST_CASE("Calendar conversion preserves fractional seconds", "[calendar][regression]") {
+    const auto a = calendar_to_jd(2000, 1, 1, 0, 0, 0.0);
+    const auto b = calendar_to_jd(2000, 1, 1, 0, 0, 1e-7);
+    CHECK(b.diff_seconds(a) == Catch::Approx(1e-7).margin(1e-10));
+    const auto c = jd_to_calendar(b);
+    CHECK(c.day == 1);
+    CHECK(c.hour == 0);
+    CHECK(c.minute == 0);
+    CHECK(c.second == Catch::Approx(1e-7).margin(1e-10));
+}
