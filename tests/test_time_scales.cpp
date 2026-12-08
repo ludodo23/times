@@ -167,3 +167,11 @@ TEST_CASE("Calendar conversion preserves fractional seconds", "[calendar][regres
     CHECK(c.minute == 0);
     CHECK(c.second == Catch::Approx(1e-7).margin(1e-10));
 }
+
+TEST_CASE("Nanosecond increments near J2000 midnight", "[calendar][precision]") {
+    const auto a = calendar_to_jd(2000,1,1);
+    const auto b = a.add_seconds(1e-9);
+    CHECK(b.diff_seconds(a) == Catch::Approx(1e-9).margin(1e-15));
+    CHECK(b.day_fraction()*86400.0 == Catch::Approx(1e-9).margin(1e-15));
+    CHECK(jd_to_calendar(b).second == Catch::Approx(1e-9).margin(1e-15));
+}
