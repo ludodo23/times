@@ -217,3 +217,49 @@ TEST_CASE("IERS finals2000A DUT1 parsing", "[providers]") {
     CHECK_THROWS(TabulatedLeapSecondProvider({{57754,37},{57755,40}}));
     CHECK_THROWS(TabulatedEarthOrientationProvider({{57754,0.5},{57754,0.4}}));
 }
+
+TEST_CASE("Strict Gregorian calendar validation", "[calendar][validation]") {
+    CHECK_NOTHROW(calendar_to_jd(2000,2,29));
+    CHECK_THROWS(calendar_to_jd(1900,2,29));
+    CHECK_THROWS(calendar_to_jd(2024,4,31));
+    CHECK_THROWS(calendar_to_jd(2024,1,1,24));
+    CHECK_THROWS(calendar_to_jd(2024,1,1,0,60));
+    CHECK_THROWS(calendar_to_jd(2024,1,1,0,0,60));
+    CHECK_THROWS(calendar_to_jd(2024,1,1,0,0,std::numeric_limits<double>::quiet_NaN()));
+    CHECK_THROWS(TimePoint::from_jd_tai({std::numeric_limits<double>::infinity(),0.}));
+}
+
+TEST_CASE("Strict ISO timestamps and offsets", "[iso]") {
+    auto utc=TimePoint::from_iso_utc("2024-01-01T00:00:00.123456789Z");
+    auto east=TimePoint::from_iso_utc("2024-01-01T01:00:00.123456789+01:00");
+    auto west=TimePoint::from_iso_utc("2023-12-31T19:00:00.123456789-05:00");
+    CHECK_THAT((east-utc).seconds(),WithinAbs(0.,1e-9));
+    CHECK_THAT((west-utc).seconds(),WithinAbs(0.,1e-9));
+    CHECK(utc.to_iso_utc()=="2024-01-01T00:00:00.123456789Z");
+    CHECK(utc.to_iso_utc(3)=="2024-01-01T00:00:00.123Z");
+    for(auto invalid: {"2024/01/01T00:00:00","2024-02-30T00:00:00Z",
+        "2024-01-01T00:00:00.Z","2024-01-01T00:00:00Zjunk",
+        "2024-01-01T00:00:00+24:00","2024-01-01T00:00:00+01:60",
+        "2024-01-01T00:00:NaN","2024-01-01T00:00:00.1234567890Z",
+        "2024-01-01T00:00:60Z","2024-01-01T00:00:00e2"})
+        CHECK_THROWS(TimePoint::from_iso_utc(invalid));
+}
+
+TEST_CASE("ISO leap labels and rounding carry", "[iso][leapsecond]") {
+    auto leap=TimePoint::from_iso_utc("2016-12-31T23:59:60.25Z");
+    auto local=TimePoint::from_iso_utc("2017-01-01T00:59:60.25+01:00");
+    CHECK_THAT((local-leap).seconds(),WithinAbs(0.,1e-9));
+    CHECK(leap.to_iso_utc(2)=="2016-12-31T23:59:60.25Z");
+    CHECK(TimePoint::from_iso_utc("2016-12-31T23:59:59.9996Z").to_iso_utc(3)
+          =="2016-12-31T23:59:60.000Z");
+    CHECK(TimePoint::from_iso_utc("2016-12-31T23:59:60.9996Z").to_iso_utc(3)
+          =="2017-01-01T00:00:00.000Z");
+    CHECK(TimePoint::from_iso_utc("2024-02-29T23:59:59.9996Z").to_iso_utc(3)
+          =="2024-03-01T00:00:00.000Z");
+    auto provider=std::make_shared<TabulatedLeapSecondProvider>(
+        std::vector<std::pair<double,double>>{{57754,37},{60000,38}});
+    TimeContext context{provider,{}};
+    auto date=jd_to_calendar(mjd_to_jd({59999.,0.}));
+    auto t=TimePoint::from_calendar_utc({date.year,date.month,date.day,23,59,60.},context);
+    CHECK_THAT((TimePoint::from_iso_utc(t.to_iso_utc(3),context)-t).seconds(),WithinAbs(0.,1e-9));
+}
