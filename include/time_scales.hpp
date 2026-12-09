@@ -104,6 +104,7 @@
 #pragma once
 #include <array>
 #include <locale>
+#include <limits>
 #include <algorithm>
 #include <memory>
 #include <vector>
@@ -359,7 +360,7 @@ inline JulianDate calendar_to_jd(int year, int month, int day,
  */
 inline CalendarDate jd_to_calendar(const JulianDate& jd) {
     validate_jd(jd);
-    if(jd.total()<1721425.5 || jd.total()>=5373484.5)
+    if(jd.diff_seconds({1721425.5,0.})<0 || jd.diff_seconds({5373484.5,0.})>=0)
         throw std::out_of_range("Calendar year outside 0001-9999");
     // Shift the large component, not the small fractional offset.
     auto n = JulianDate{jd.jd1 + 0.5, jd.jd2}.normalized();
