@@ -173,3 +173,47 @@ TEST_CASE("TAI arithmetic across positive leap second", "[utc][tai]") {
     CHECK_THROWS(TimePoint::from_calendar_utc({2016,12,30,23,59,60.}));
     CHECK_THROWS(TimePoint::from_calendar_utc({1971,12,31,23,59,59.}));
 }
+
+TEST_CASE("External leap-second snapshot and epoch-dependent DUT1", "[providers]") {
+    std::istringstream input("# Synthetic IERS table\n57753 31 12 2016 36\n57754 1 1 2017 37\n");
+    auto leaps=std::make_shared<TabulatedLeapSecondProvider>(
+        TabulatedLeapSecondProvider::from_iers(input));
+    auto eop=std::make_shared<TabulatedEarthOrientationProvider>(
+        std::vector<std::pair<double,double>>{{57753,-0.4},{57754,0.5},{57755,0.4}});
+    TimeContext context{leaps,eop};
+    auto start=TimePoint::from_calendar_utc({2016,12,31},context);
+    auto middle=start+DeltaTime::from_seconds(43200.5);
+    auto end=start+DeltaTime::from_seconds(86401.);
+    CHECK_THAT(start.dut1(),WithinAbs(-0.4,1e-10));
+    CHECK_THAT(middle.dut1(),WithinAbs(-0.45,1e-10));
+    CHECK_THAT(end.dut1(),WithinAbs(0.5,1e-10));
+    auto leap=end-DeltaTime::from_seconds(1.);
+    CHECK_THAT(leap.calendar_utc().second,WithinAbs(60.,1e-9));
+    CHECK_THAT((end-leap).seconds(),WithinAbs(1.,1e-9));
+    CHECK_THROWS((end+DeltaTime::from_days(2)).dut1());
+    middle.set_dut1(0.1);
+    CHECK_THAT(middle.dut1(),WithinAbs(0.1,1e-12));
+}
+
+TEST_CASE("Synthetic future leap second uses selected snapshot", "[providers]") {
+    auto leaps=std::make_shared<TabulatedLeapSecondProvider>(
+        std::vector<std::pair<double,double>>{{57754,37},{60000,38}});
+    TimeContext context{leaps,{}};
+    auto midnight=TimePoint::from_jd_utc(mjd_to_jd({60000.,0.}),context);
+    auto leap=midnight-DeltaTime::from_seconds(1.);
+    CHECK_THAT(leap.calendar_utc().second,WithinAbs(60.,1e-9));
+    CHECK_THAT(midnight.tai().diff_seconds(mjd_to_jd({60000.,0.})),WithinAbs(38.,1e-9));
+    CHECK_THAT(TimePoint::from_mjd_utc(60000.).tai().diff_seconds(mjd_to_jd({60000.,0.})),WithinAbs(37.,1e-9));
+}
+
+TEST_CASE("IERS finals2000A DUT1 parsing", "[providers]") {
+    std::string line(68,' ');
+    line.replace(7,8,"57754.00");
+    line.replace(58,10," 0.5000000");
+    std::istringstream input(line+"\n");
+    auto eop=TabulatedEarthOrientationProvider::from_finals2000a(input);
+    auto t=TimePoint::from_mjd_utc(57754.);
+    CHECK_THAT(eop.dut1(t.tai(),default_leap_seconds()),WithinAbs(0.5,1e-12));
+    CHECK_THROWS(TabulatedLeapSecondProvider({{57754,37},{57755,40}}));
+    CHECK_THROWS(TabulatedEarthOrientationProvider({{57754,0.5},{57754,0.4}}));
+}
