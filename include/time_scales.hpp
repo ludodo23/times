@@ -103,6 +103,11 @@
 
 #pragma once
 #include <array>
+#include <algorithm>
+#include <memory>
+#include <vector>
+#include <istream>
+#include <utility>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -382,15 +387,72 @@ inline JulianDate utc_midnight(const JulianDate& jd) {
     auto n=JulianDate{jd.jd1+0.5,jd.jd2}.normalized();
     return {n.jd1-0.5,0.0};
 }
-inline double utc_day_offset(const JulianDate& midnight) {
+// Providers are immutable snapshots. No global mutable configuration.
+class LeapSecondProvider {
+public:
+    virtual ~LeapSecondProvider() = default;
+    virtual double offset(double midnight_mjd) const = 0;
+};
+class BuiltinLeapSecondProvider final : public LeapSecondProvider {
+public:
+    double offset(double mjd) const override {
+        if(!std::isfinite(mjd) || mjd<41317.) throw std::invalid_argument("UTC before 1972 or invalid epoch");
+        return leap_seconds(mjd);
+    }
+};
+inline const LeapSecondProvider& default_leap_seconds() {
+    static const BuiltinLeapSecondProvider provider;
+    return provider;
+}
+class TabulatedLeapSecondProvider final : public LeapSecondProvider {
+    std::vector<std::pair<double,double>> rows_;
+public:
+    explicit TabulatedLeapSecondProvider(std::vector<std::pair<double,double>> rows)
+        : rows_(std::move(rows)) {
+        if(rows_.empty()) throw std::invalid_argument("Empty leap-second table");
+        for(size_t i=0;i<rows_.size();++i) {
+            auto [m,d]=rows_[i];
+            if(!std::isfinite(m)||m<41317||m!=std::floor(m)||!std::isfinite(d)||
+               d!=std::floor(d)||d<0||d>=86400||
+               (i && (m<=rows_[i-1].first || std::abs(d-rows_[i-1].second)!=1)))
+                throw std::invalid_argument("Invalid leap-second table");
+        }
+    }
+    double offset(double mjd) const override {
+        if(!std::isfinite(mjd)) throw std::invalid_argument("Invalid epoch");
+        auto it=std::upper_bound(rows_.begin(),rows_.end(),mjd,
+            [](double m,const auto& row){return m<row.first;});
+        if(it==rows_.begin()) throw std::out_of_range("Leap-second table starts after epoch");
+        return std::prev(it)->second;
+    }
+    // IERS Leap_Second.dat: MJD day month year TAI-UTC.
+    static TabulatedLeapSecondProvider from_iers(std::istream& in) {
+        std::vector<std::pair<double,double>> rows;
+        std::string line;
+        while(std::getline(in,line)) {
+            auto pos=line.find_first_not_of(" \t\r");
+            if(pos==std::string::npos || line[pos]=='#') continue;
+            std::istringstream row(line);
+            double mjd,offset; int day,month,year;
+            if(!(row>>mjd>>day>>month>>year>>offset))
+                throw std::invalid_argument("Invalid IERS leap-second row");
+            if(jd_to_mjd(calendar_to_jd(year,month,day)).total()!=mjd)
+                throw std::invalid_argument("Inconsistent IERS leap-second date");
+            rows.emplace_back(mjd,offset);
+        }
+        if(in.bad()) throw std::runtime_error("Leap-second input failure");
+        return TabulatedLeapSecondProvider(std::move(rows));
+    }
+};
+inline double utc_day_offset(const JulianDate& midnight, const LeapSecondProvider& leaps=default_leap_seconds()) {
     double mjd=jd_to_mjd(midnight).total();
     if(mjd<41317.0) throw std::invalid_argument("UTC before 1972 is unsupported");
-    return leap_seconds(mjd);
+    return leaps.offset(mjd);
 }
-inline double utc_day_length(const JulianDate& midnight) {
-    return SEC_PER_DAY+utc_day_offset(midnight+1.0)-utc_day_offset(midnight);
+inline double utc_day_length(const JulianDate& midnight, const LeapSecondProvider& leaps=default_leap_seconds()) {
+    return SEC_PER_DAY+utc_day_offset(midnight+1.0,leaps)-utc_day_offset(midnight,leaps);
 }
-inline JulianDate calendar_to_utc(const CalendarDate& c) {
+inline JulianDate calendar_to_utc(const CalendarDate& c, const LeapSecondProvider& leaps=default_leap_seconds()) {
     if(c.month<1 || c.month>12 || c.day<1 || c.day>31 ||
        c.hour<0 || c.hour>23 || c.minute<0 || c.minute>59 ||
        !std::isfinite(c.second) || c.second<0)
@@ -399,14 +461,14 @@ inline JulianDate calendar_to_utc(const CalendarDate& c) {
     auto check=jd_to_calendar(midnight);
     if(check.year!=c.year || check.month!=c.month || check.day!=c.day)
         throw std::invalid_argument("Invalid UTC date");
-    double length=utc_day_length(midnight);
+    double length=utc_day_length(midnight,leaps);
     double limit=(c.hour==23 && c.minute==59)?60+length-SEC_PER_DAY:60;
-    if(c.second>=limit) throw std::invalid_argument("Invalid UTC second");
+    if(c.second>=limit || (length<SEC_PER_DAY && c.hour==23 && c.minute==59 && c.second>=59)) throw std::invalid_argument("Invalid UTC second");
     return {midnight.jd1,(c.hour*3600.0+c.minute*60.0+c.second)/length};
 }
-inline CalendarDate utc_to_calendar(const JulianDate& utc) {
+inline CalendarDate utc_to_calendar(const JulianDate& utc, const LeapSecondProvider& leaps=default_leap_seconds()) {
     auto midnight=utc_midnight(utc);
-    double seconds=utc.diff_seconds(midnight)*utc_day_length(midnight)/SEC_PER_DAY;
+    double seconds=utc.diff_seconds(midnight)*utc_day_length(midnight,leaps)/SEC_PER_DAY;
     auto c=jd_to_calendar(midnight);
     if(seconds>=SEC_PER_DAY) {
         c.hour=23; c.minute=59; c.second=seconds-86340.0;
@@ -418,19 +480,19 @@ inline CalendarDate utc_to_calendar(const JulianDate& utc) {
     }
     return c;
 }
-inline JulianDate utc_to_tai(const JulianDate& utc) {
+inline JulianDate utc_to_tai(const JulianDate& utc, const LeapSecondProvider& leaps=default_leap_seconds()) {
     auto midnight=utc_midnight(utc);
-    double elapsed=utc.diff_seconds(midnight)*utc_day_length(midnight)/SEC_PER_DAY;
-    return {midnight.jd1,(utc_day_offset(midnight)+elapsed)/SEC_PER_DAY};
+    double elapsed=utc.diff_seconds(midnight)*utc_day_length(midnight,leaps)/SEC_PER_DAY;
+    return {midnight.jd1,(utc_day_offset(midnight,leaps)+elapsed)/SEC_PER_DAY};
 }
-inline JulianDate tai_to_utc(const JulianDate& tai) {
+inline JulianDate tai_to_utc(const JulianDate& tai, const LeapSecondProvider& leaps=default_leap_seconds()) {
     auto midnight=utc_midnight(tai);
-    auto start=JulianDate{midnight.jd1,utc_day_offset(midnight)/SEC_PER_DAY};
+    auto start=JulianDate{midnight.jd1,utc_day_offset(midnight,leaps)/SEC_PER_DAY};
     if(tai.diff_seconds(start)<0) {
         midnight=utc_midnight(midnight-1.0);
-        start=JulianDate{midnight.jd1,utc_day_offset(midnight)/SEC_PER_DAY};
+        start=JulianDate{midnight.jd1,utc_day_offset(midnight,leaps)/SEC_PER_DAY};
     }
-    return {midnight.jd1,tai.diff_seconds(start)/utc_day_length(midnight)};
+    return {midnight.jd1,tai.diff_seconds(start)/utc_day_length(midnight,leaps)};
 }
 
 // ───────────────────────────────────────────────────────────────
@@ -707,9 +769,9 @@ inline JulianDate tdb_to_tt(const JulianDate& jd_tdb,
 //   UT1 = UTC + DUT1   (DUT1 publié par l'IERS Bulletin A)
 // ───────────────────────────────────────────────────────────────
 
-inline JulianDate utc_to_ut1(const JulianDate& jd_utc, double dut1_s) {
+inline JulianDate utc_to_ut1(const JulianDate& jd_utc, double dut1_s, const LeapSecondProvider& leaps=default_leap_seconds()) {
     auto midnight=utc_midnight(jd_utc);
-    return midnight.add_seconds(jd_utc.diff_seconds(midnight)*utc_day_length(midnight)/SEC_PER_DAY+dut1_s);
+    return midnight.add_seconds(jd_utc.diff_seconds(midnight)*utc_day_length(midnight,leaps)/SEC_PER_DAY+dut1_s);
 }
 inline JulianDate ut1_to_utc(const JulianDate& jd_ut1, double dut1_s) {
     auto nominal=jd_ut1.add_seconds(-dut1_s);
@@ -843,8 +905,86 @@ private:
  *   tp - DeltaTime  → TimePoint
  *   tp - TimePoint  → DeltaTime
  */
+// Interpolate UT1-TAI on a continuous TAI axis, not DUT1 across a leap.
+class EarthOrientationProvider {
+public:
+    virtual ~EarthOrientationProvider() = default;
+    virtual double dut1(const JulianDate& tai,const LeapSecondProvider& leaps) const = 0;
+};
+class TabulatedEarthOrientationProvider final : public EarthOrientationProvider {
+    std::vector<std::pair<double,double>> rows_; // UTC midnight MJD, DUT1 seconds
+public:
+    explicit TabulatedEarthOrientationProvider(std::vector<std::pair<double,double>> rows)
+        : rows_(std::move(rows)) {
+        if(rows_.empty()) throw std::invalid_argument("Empty EOP table");
+        for(size_t i=0;i<rows_.size();++i) {
+            auto [m,d]=rows_[i];
+            if(!std::isfinite(m)||m<41317||m!=std::floor(m)||!std::isfinite(d)||
+               std::abs(d)>1.0||(i&&m<=rows_[i-1].first))
+                throw std::invalid_argument("Invalid EOP table");
+        }
+    }
+    // IERS finals2000A fixed-width format: MJD columns 8-15,
+    // UT1-UTC columns 59-68. Missing DUT1 rows are skipped.
+    static TabulatedEarthOrientationProvider from_finals2000a(std::istream& in) {
+        std::vector<std::pair<double,double>> rows;
+        std::string line;
+        while(std::getline(in,line)) {
+            if(line.find_first_not_of(" \t\r")==std::string::npos) continue;
+            if(line.size()<68) throw std::invalid_argument("Short finals2000A row");
+            auto field=line.substr(58,10);
+            if(field.find_first_not_of(" ")==std::string::npos) continue;
+            auto parse=[](const std::string& field) {
+                std::istringstream stream(field); double value; char extra;
+                if(!(stream>>value)||(stream>>extra)) throw std::invalid_argument("Invalid EOP field");
+                return value;
+            };
+            rows.emplace_back(parse(line.substr(7,8)),parse(field));
+        }
+        if(in.bad()) throw std::runtime_error("EOP input failure");
+        return TabulatedEarthOrientationProvider(std::move(rows));
+    }
+    double dut1(const JulianDate& tai,const LeapSecondProvider& leaps) const override {
+        auto epoch=[&](const auto& row) {
+            return utc_to_tai(mjd_to_jd({row.first,0.}),leaps);
+        };
+        auto it=std::lower_bound(rows_.begin(),rows_.end(),tai,
+            [&](const auto& row,const JulianDate& t){return epoch(row).diff_seconds(t)<0;});
+        if(it==rows_.end()) throw std::out_of_range("EOP epoch after table");
+        if(epoch(*it).diff_seconds(tai)==0) return it->second;
+        if(it==rows_.begin()) throw std::out_of_range("EOP epoch before table");
+        auto prev=std::prev(it);
+        double span=epoch(*it).diff_seconds(epoch(*prev));
+        double w=tai.diff_seconds(epoch(*prev))/span;
+        double a=prev->second-leaps.offset(prev->first);
+        double b=it->second-leaps.offset(it->first);
+        auto midnight=utc_midnight(tai_to_utc(tai,leaps));
+        return a+w*(b-a)+utc_day_offset(midnight,leaps);
+    }
+};
+struct TimeContext {
+    std::shared_ptr<const LeapSecondProvider> leap_seconds;
+    std::shared_ptr<const EarthOrientationProvider> earth_orientation;
+    const LeapSecondProvider& leaps() const {
+        return leap_seconds ? *leap_seconds : default_leap_seconds();
+    }
+};
+
 class TimePoint {
 public:
+    static TimePoint from_jd_tai(const JulianDate& jd, TimeContext context) {
+        auto t=from_jd_tai(jd);
+        t.context_=std::move(context);
+        return t;
+    }
+    static TimePoint from_jd_utc(const JulianDate& jd, TimeContext context) {
+        auto tai=utc_to_tai(jd,context.leaps());
+        return from_jd_tai(tai,std::move(context));
+    }
+    static TimePoint from_calendar_utc(const CalendarDate& c, TimeContext context) {
+        auto jd=calendar_to_utc(c,context.leaps());
+        return from_jd_utc(jd,std::move(context));
+    }
     static TimePoint from_jd_tai(const JulianDate& jd,double dut1=0.0) {
         return TimePoint(jd,dut1,0,0,0,0,true);
     }
@@ -907,12 +1047,12 @@ public:
                       double u_m = 0.0, double v_m = 0.0) noexcept {
         ut_ = ut; elong_ = elong_rad; u_ = u_m; v_ = v_m;
     }
-    void set_dut1(double dut1) noexcept { dut1_ = dut1; }
+    void set_dut1(double dut1) noexcept { context_.earth_orientation.reset(); dut1_ = dut1; }
 
     // ── Accesseurs d'échelles ─────────────────────────────────
 
-    JulianDate utc() const { return tai_to_utc(jd_tai_); }
-    JulianDate ut1() const { return utc_to_ut1(utc(), dut1_); }
+    JulianDate utc() const { return tai_to_utc(jd_tai_,context_.leaps()); }
+    JulianDate ut1() const { return utc_to_ut1(utc(), dut1(),context_.leaps()); }
     JulianDate tai() const noexcept { return jd_tai_; }
     JulianDate tt()  const noexcept { return tai_to_tt(jd_tai_); }
     JulianDate tcg() const noexcept { return tt_to_tcg(tt()); }
@@ -929,7 +1069,7 @@ ModifiedJulianDate mjd_tdb() const noexcept {
 ModifiedJulianDate mjd_tcb() const noexcept {
     return jd_to_mjd(tcb());
 }
-    CalendarDate calendar_utc() const { return utc_to_calendar(utc()); }
+    CalendarDate calendar_utc() const { return utc_to_calendar(utc(),context_.leaps()); }
     CalendarDate calendar_tt()  const { return jd_to_calendar(tt()); }
     CalendarDate calendar_ut1() const { return jd_to_calendar(ut1()); }
     CalendarDate calendar_tai() const { return jd_to_calendar(tai()); }
@@ -946,17 +1086,21 @@ ModifiedJulianDate mjd_tcb() const noexcept {
         return j2000_centuries_tt() * 36525.0 * SEC_PER_DAY;
     }
 
-    double dut1() const noexcept { return dut1_; }
+    double dut1() const {
+        return context_.earth_orientation ? context_.earth_orientation->dut1(jd_tai_,context_.leaps()) : dut1_;
+    }
 
     // ── Arithmétique ──────────────────────────────────────────
 
     TimePoint operator+(const DeltaTime& dt) const noexcept {
-        return TimePoint(jd_tai_.add_seconds(dt.seconds()), dut1_,
-                         ut_, elong_, u_, v_, true);
+        auto result=*this;
+        result.jd_tai_=jd_tai_.add_seconds(dt.seconds());
+        return result;
     }
     TimePoint operator-(const DeltaTime& dt) const noexcept {
-        return TimePoint(jd_tai_.add_seconds(-dt.seconds()), dut1_,
-                         ut_, elong_, u_, v_, true);
+        auto result=*this;
+        result.jd_tai_=jd_tai_.add_seconds(-dt.seconds());
+        return result;
     }
     DeltaTime operator-(const TimePoint& other) const noexcept {
         return DeltaTime::from_seconds(jd_tai_.diff_seconds(other.jd_tai_));
@@ -965,9 +1109,9 @@ ModifiedJulianDate mjd_tcb() const noexcept {
     // ── Affichage ─────────────────────────────────────────────
 
     std::string summary() const {
-        auto line = [](const std::string& label, const JulianDate& jd,
+        auto line = [this](const std::string& label, const JulianDate& jd,
                        const std::string& extra = "") {
-            CalendarDate c = label == "UTC" ? utc_to_calendar(jd) : jd_to_calendar(jd);
+            CalendarDate c = label == "UTC" ? utc_to_calendar(jd,context_.leaps()) : jd_to_calendar(jd);
             std::ostringstream o;
             o << "  " << std::left << std::setw(5) << label << " : "
               << c.to_string()
@@ -980,7 +1124,7 @@ ModifiedJulianDate mjd_tcb() const noexcept {
         o << "╔══════════════════════════════════════════════════════════╗\n";
         o << line("UTC",  utc()) << "\n";
         o << line("UT1",  ut1(),
-                  "  (DUT1=" + std::to_string(dut1_) + " s)") << "\n";
+                  "  (DUT1=" + std::to_string(dut1()) + " s)") << "\n";
         o << line("TAI",  tai()) << "\n";
         o << line("TT",   tt())  << "\n";
         o << line("TCG",  tcg()) << "\n";
@@ -1003,6 +1147,7 @@ private:
         : jd_tai_(is_tai ? jd_utc : utc_to_tai(jd_utc)), dut1_(dut1),
           ut_(ut), elong_(elong), u_(u), v_(v) {}
 
+    TimeContext context_;
     JulianDate jd_tai_;
     double dut1_  = 0.0;  ///< UT1 − UTC (IERS Bulletin A)
     double ut_    = 0.0;  ///< UT1 − J2000 (jours), pour TDB
