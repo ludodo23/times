@@ -145,3 +145,31 @@ TEST_CASE("High precision fractional seconds", "[precision]")
 
     REQUIRE(cal.second == Catch::Approx(0.123456789).epsilon(1e-12));
 }
+TEST_CASE("Split JD retains ten nanoseconds", "[precision]") {
+    JulianDate a{2451545.,0.};
+    auto b=a.add_seconds(1e-8).normalized();
+    CHECK_THAT(b.diff_seconds(a),WithinAbs(1e-8,1e-11));
+    auto c=calendar_to_jd(2000,1,1,12,0,1e-8);
+    CHECK_THAT(c.diff_seconds(a),WithinAbs(1e-8,2e-11));
+    CHECK_THAT(jd_to_calendar(c).second,WithinAbs(1e-8,2e-11));
+    CHECK_THAT(JulianDate(2451544.5,0.).day_fraction(),WithinAbs(0.,1e-15));
+}
+
+TEST_CASE("TAI arithmetic across positive leap second", "[utc][tai]") {
+    auto a=TimePoint::from_calendar_utc({2016,12,31,23,59,59.});
+    auto b=TimePoint::from_calendar_utc({2016,12,31,23,59,60.});
+    auto c=TimePoint::from_calendar_utc({2017,1,1,0,0,0.});
+    CHECK_THAT((c-a).seconds(),WithinAbs(2.,1e-9));
+    CHECK_THAT((b-a).seconds(),WithinAbs(1.,1e-9));
+    CHECK_THAT((a+DeltaTime::from_seconds(1)-b).seconds(),WithinAbs(0.,1e-9));
+    CHECK_THAT((c-DeltaTime::from_seconds(1)-b).seconds(),WithinAbs(0.,1e-9));
+    auto leap=b.calendar_utc();
+    CHECK(leap.day==31);
+    CHECK(leap.hour==23);
+    CHECK(leap.minute==59);
+    CHECK_THAT(leap.second,WithinAbs(60.,1e-9));
+    auto round=TimePoint::from_jd_utc(b.utc());
+    CHECK_THAT((round-b).seconds(),WithinAbs(0.,1e-9));
+    CHECK_THROWS(TimePoint::from_calendar_utc({2016,12,30,23,59,60.}));
+    CHECK_THROWS(TimePoint::from_calendar_utc({1971,12,31,23,59,59.}));
+}
