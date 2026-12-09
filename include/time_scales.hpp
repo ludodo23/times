@@ -103,6 +103,7 @@
 
 #pragma once
 #include <array>
+#include <locale>
 #include <algorithm>
 #include <memory>
 #include <vector>
@@ -319,7 +320,25 @@ inline double leap_seconds(double mjd_utc) noexcept {
  * Algorithme : Meeus, Astronomical Algorithms, ch. 7.
  * Valide pour le calendrier grégorien (après 1582-10-15).
  */
+// Supported civil calendar: proleptic Gregorian, years 0001-9999.
+inline void validate_calendar(const CalendarDate& c, bool allow_leap=false) {
+    constexpr int days[]={31,28,31,30,31,30,31,31,30,31,30,31};
+    if(c.year<1 || c.year>9999 || c.month<1 || c.month>12)
+        throw std::invalid_argument("Invalid calendar year or month");
+    bool leap=c.year%4==0 && (c.year%100!=0 || c.year%400==0);
+    int limit=days[c.month-1]+(c.month==2 && leap);
+    if(c.day<1 || c.day>limit || c.hour<0 || c.hour>23 ||
+       c.minute<0 || c.minute>59 || !std::isfinite(c.second) ||
+       c.second<0 || c.second>=(allow_leap?61.:60.))
+        throw std::invalid_argument("Invalid calendar fields");
+}
+inline void validate_jd(const JulianDate& jd) {
+    if(!std::isfinite(jd.jd1)||!std::isfinite(jd.jd2)||
+       !std::isfinite(jd.total()))
+        throw std::invalid_argument("Non-finite Julian date");
+}
 inline JulianDate calendar_to_jd(const CalendarDate& c) {
+    validate_calendar(c);
     int Y = c.year, M = c.month;
     if (M <= 2) { Y -= 1; M += 12; }
     int A = Y / 100;
@@ -339,6 +358,9 @@ inline JulianDate calendar_to_jd(int year, int month, int day,
  * Algorithme : Meeus, ch. 7.
  */
 inline CalendarDate jd_to_calendar(const JulianDate& jd) {
+    validate_jd(jd);
+    if(jd.total()<1721425.5 || jd.total()>=5373484.5)
+        throw std::out_of_range("Calendar year outside 0001-9999");
     // Shift the large component, not the small fractional offset.
     auto n = JulianDate{jd.jd1 + 0.5, jd.jd2}.normalized();
     double Z = n.jd1, F = n.jd2;
@@ -385,6 +407,7 @@ inline JulianDate mjd_to_jd(const ModifiedJulianDate& mjd) noexcept {
 // UTC uses quasi-JD: the fractional day spans its actual SI duration.
 // The built-in table supports UTC from 1972 onward.
 inline JulianDate utc_midnight(const JulianDate& jd) {
+    validate_jd(jd);
     auto n=JulianDate{jd.jd1+0.5,jd.jd2}.normalized();
     return {n.jd1-0.5,0.0};
 }
@@ -454,14 +477,8 @@ inline double utc_day_length(const JulianDate& midnight, const LeapSecondProvide
     return SEC_PER_DAY+utc_day_offset(midnight+1.0,leaps)-utc_day_offset(midnight,leaps);
 }
 inline JulianDate calendar_to_utc(const CalendarDate& c, const LeapSecondProvider& leaps=default_leap_seconds()) {
-    if(c.month<1 || c.month>12 || c.day<1 || c.day>31 ||
-       c.hour<0 || c.hour>23 || c.minute<0 || c.minute>59 ||
-       !std::isfinite(c.second) || c.second<0)
-        throw std::invalid_argument("Invalid UTC calendar");
+    validate_calendar(c,true);
     auto midnight=calendar_to_jd(c.year,c.month,c.day);
-    auto check=jd_to_calendar(midnight);
-    if(check.year!=c.year || check.month!=c.month || check.day!=c.day)
-        throw std::invalid_argument("Invalid UTC date");
     double length=utc_day_length(midnight,leaps);
     double limit=(c.hour==23 && c.minute==59)?60+length-SEC_PER_DAY:60;
     if(c.second>=limit || (length<SEC_PER_DAY && c.hour==23 && c.minute==59 && c.second>=59)) throw std::invalid_argument("Invalid UTC second");
@@ -1033,31 +1050,99 @@ public:
      * Interprété comme UTC.
      */
     static TimePoint from_iso_utc(std::string_view iso, double dut1 = 0.0) {
-        CalendarDate c;
-        // format attendu : "YYYY-MM-DDTHH:MM:SS[.sss]"
-        if (iso.size() < 19)
-            throw std::invalid_argument("ISO date trop courte");
-        auto parse_int = [](std::string_view sv, int pos, int len) {
-            int v = 0;
-            for (int i = pos; i < pos + len; ++i)
-                v = v * 10 + (sv[i] - '0');
-            return v;
+        auto t=from_iso_utc(iso,TimeContext{});
+        t.set_dut1(dut1);
+        return t;
+    }
+    static TimePoint from_iso_utc(std::string_view iso, TimeContext context) {
+        auto fail=[](){throw std::invalid_argument("Invalid ISO 8601 UTC timestamp");};
+        if(iso.size()<19 || iso[4]!='-' || iso[7]!='-' ||
+           iso[10]!='T' || iso[13]!=':' || iso[16]!=':') fail();
+        auto digit=[](char c){return c>='0' && c<='9';};
+        auto integer=[&](size_t pos,size_t count) {
+            if(pos+count>iso.size()) fail();
+            int value=0;
+            for(size_t i=pos;i<pos+count;++i) {
+                if(!digit(iso[i])) fail();
+                value=value*10+iso[i]-'0';
+            }
+            return value;
         };
-        c.year   = parse_int(iso,  0, 4);
-        c.month  = parse_int(iso,  5, 2);
-        c.day    = parse_int(iso,  8, 2);
-        c.hour   = parse_int(iso, 11, 2);
-        c.minute = parse_int(iso, 14, 2);
-        c.second = std::stod(std::string(iso.substr(17)));
-        return from_calendar_utc(c, dut1);
+        CalendarDate c{integer(0,4),integer(5,2),integer(8,2),
+                       integer(11,2),integer(14,2),double(integer(17,2))};
+        size_t pos=19;
+        if(pos<iso.size() && iso[pos]=='.') {
+            ++pos;
+            size_t begin=pos;
+            double scale=0.1;
+            while(pos<iso.size() && digit(iso[pos])) {
+                c.second+=(iso[pos++]-'0')*scale;
+                scale*=0.1;
+            }
+            if(pos==begin || pos-begin>9) fail();
+        }
+        validate_calendar(c,true);
+        int offset=0;
+        if(pos<iso.size() && iso[pos]=='Z') ++pos;
+        else if(pos<iso.size() && (iso[pos]=='+' || iso[pos]=='-')) {
+            int sign=iso[pos]=='+'?1:-1;
+            if(iso.size()-pos!=6 || iso[pos+3]!=':') fail();
+            int h=integer(pos+1,2),m=integer(pos+4,2);
+            if(h>23 || m>59) fail();
+            offset=sign*(60*h+m);
+            pos+=6;
+        }
+        if(pos!=iso.size()) fail();
+        // Shift whole civil minutes, preserving the seconds label even at a leap.
+        if(offset!=0) {
+            auto midnight=calendar_to_jd(c.year,c.month,c.day);
+            int minutes=c.hour*60+c.minute-offset;
+            int day_shift=minutes<0?-1:(minutes>=1440?1:0);
+            minutes-=day_shift*1440;
+            auto date=jd_to_calendar(midnight+double(day_shift));
+            c.year=date.year; c.month=date.month; c.day=date.day;
+            c.hour=minutes/60; c.minute=minutes%60;
+        }
+        return from_calendar_utc(c,std::move(context));
+    }
+
+    // Round the UTC seconds label, carrying according to the actual day length.
+    std::string to_iso_utc(unsigned precision=9) const {
+        if(precision>9) throw std::invalid_argument("ISO precision must be 0-9");
+        auto c=calendar_utc();
+        double scale=std::pow(10.,double(precision));
+        double rounded=std::round(c.second*scale)/scale;
+        auto midnight=calendar_to_jd(c.year,c.month,c.day);
+        double length=utc_day_length(midnight,context_.leaps());
+        double limit=(c.hour==23 && c.minute==59)?60+length-SEC_PER_DAY:60;
+        if(rounded>=limit) {
+            if(c.hour==23 && c.minute==59) c=jd_to_calendar(midnight+1.);
+            else {
+                if(++c.minute==60) {c.minute=0; ++c.hour;}
+                c.second=0;
+            }
+        } else c.second=rounded;
+        std::ostringstream out;
+        out.imbue(std::locale::classic());
+        out<<std::setfill('0')<<std::setw(4)<<c.year<<'-'
+           <<std::setw(2)<<c.month<<'-'<<std::setw(2)<<c.day<<'T'
+           <<std::setw(2)<<c.hour<<':'<<std::setw(2)<<c.minute<<':'
+           <<std::fixed<<std::setprecision(precision)
+           <<std::setw(precision?3+precision:2)<<c.second<<'Z';
+        return out.str();
     }
 
     // ── Paramètres optionnels pour TDB précis ─────────────────
     void set_observer(double ut, double elong_rad,
-                      double u_m = 0.0, double v_m = 0.0) noexcept {
+                      double u_m = 0.0, double v_m = 0.0) {
+        if(!std::isfinite(ut)||!std::isfinite(elong_rad)||!std::isfinite(u_m)||!std::isfinite(v_m))
+            throw std::invalid_argument("Non-finite observer");
         ut_ = ut; elong_ = elong_rad; u_ = u_m; v_ = v_m;
     }
-    void set_dut1(double dut1) noexcept { context_.earth_orientation.reset(); dut1_ = dut1; }
+    void set_dut1(double dut1) {
+        if(!std::isfinite(dut1)) throw std::invalid_argument("Non-finite DUT1");
+        context_.earth_orientation.reset(); dut1_ = dut1;
+    }
 
     // ── Accesseurs d'échelles ─────────────────────────────────
 
@@ -1102,14 +1187,16 @@ ModifiedJulianDate mjd_tcb() const noexcept {
 
     // ── Arithmétique ──────────────────────────────────────────
 
-    TimePoint operator+(const DeltaTime& dt) const noexcept {
+    TimePoint operator+(const DeltaTime& dt) const {
         auto result=*this;
         result.jd_tai_=jd_tai_.add_seconds(dt.seconds());
+        validate_jd(result.jd_tai_);
         return result;
     }
-    TimePoint operator-(const DeltaTime& dt) const noexcept {
+    TimePoint operator-(const DeltaTime& dt) const {
         auto result=*this;
         result.jd_tai_=jd_tai_.add_seconds(-dt.seconds());
+        validate_jd(result.jd_tai_);
         return result;
     }
     DeltaTime operator-(const TimePoint& other) const noexcept {
@@ -1155,7 +1242,10 @@ private:
                        double ut = 0.0, double elong = 0.0,
                        double u  = 0.0, double v     = 0.0, bool is_tai=false)
         : jd_tai_(is_tai ? jd_utc : utc_to_tai(jd_utc)), dut1_(dut1),
-          ut_(ut), elong_(elong), u_(u), v_(v) {}
+          ut_(ut), elong_(elong), u_(u), v_(v) {
+        validate_jd(jd_tai_);
+        if(!std::isfinite(dut1)) throw std::invalid_argument("Non-finite DUT1");
+    }
 
     TimeContext context_;
     JulianDate jd_tai_;
