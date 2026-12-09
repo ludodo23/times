@@ -185,7 +185,10 @@ struct JulianDate {
 
     // ── Arithmétique ──────────────────────────────────────────
     JulianDate add_seconds(double s) const noexcept {
-        return { jd1, jd2 + s / SEC_PER_DAY };
+        double whole;
+        double fraction=std::modf(s/SEC_PER_DAY,&whole);
+        if (std::abs(jd2+fraction)>=2.0) return JulianDate{jd1+whole,jd2+fraction}.normalized();
+        return {jd1+whole,jd2+fraction};
     }
 
     double diff_seconds(const JulianDate& other) const noexcept {
@@ -417,14 +420,14 @@ inline CalendarDate utc_to_calendar(const JulianDate& utc) {
 inline JulianDate utc_to_tai(const JulianDate& utc) {
     auto midnight=utc_midnight(utc);
     double elapsed=utc.diff_seconds(midnight)*utc_day_length(midnight)/SEC_PER_DAY;
-    return midnight.add_seconds(utc_day_offset(midnight)+elapsed);
+    return {midnight.jd1,(utc_day_offset(midnight)+elapsed)/SEC_PER_DAY};
 }
 inline JulianDate tai_to_utc(const JulianDate& tai) {
     auto midnight=utc_midnight(tai);
-    auto start=midnight.add_seconds(utc_day_offset(midnight));
+    auto start=JulianDate{midnight.jd1,utc_day_offset(midnight)/SEC_PER_DAY};
     if(tai.diff_seconds(start)<0) {
         midnight=utc_midnight(midnight-1.0);
-        start=midnight.add_seconds(utc_day_offset(midnight));
+        start=JulianDate{midnight.jd1,utc_day_offset(midnight)/SEC_PER_DAY};
     }
     return {midnight.jd1,tai.diff_seconds(start)/utc_day_length(midnight)};
 }
@@ -707,8 +710,10 @@ inline JulianDate utc_to_ut1(const JulianDate& jd_utc, double dut1_s) {
     auto midnight=utc_midnight(jd_utc);
     return midnight.add_seconds(jd_utc.diff_seconds(midnight)*utc_day_length(midnight)/SEC_PER_DAY+dut1_s);
 }
-inline JulianDate ut1_to_utc(const JulianDate& jd_ut1, double dut1_s) noexcept {
-    return jd_ut1.add_seconds(-dut1_s);
+inline JulianDate ut1_to_utc(const JulianDate& jd_ut1, double dut1_s) {
+    auto nominal=jd_ut1.add_seconds(-dut1_s);
+    auto midnight=utc_midnight(nominal);
+    return {midnight.jd1,nominal.diff_seconds(midnight)/utc_day_length(midnight)};
 }
 
 // ───────────────────────────────────────────────────────────────
@@ -961,7 +966,7 @@ ModifiedJulianDate mjd_tcb() const noexcept {
     std::string summary() const {
         auto line = [](const std::string& label, const JulianDate& jd,
                        const std::string& extra = "") {
-            CalendarDate c = jd_to_calendar(jd);
+            CalendarDate c = label == "UTC" ? utc_to_calendar(jd) : jd_to_calendar(jd);
             std::ostringstream o;
             o << "  " << std::left << std::setw(5) << label << " : "
               << c.to_string()
