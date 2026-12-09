@@ -179,7 +179,7 @@ struct JulianDate {
 
     /// Fraction de jour dans [0, 1)
     double day_fraction() const noexcept {
-        double f = std::fmod(jd2 + 0.5, 1.0);   // décale à minuit
+        double f = std::fmod(std::fmod(jd1, 1.0) + std::fmod(jd2, 1.0) + 0.5, 1.0);   // décale à minuit
         return f < 0.0 ? f + 1.0 : f;
     }
 
@@ -201,7 +201,10 @@ struct JulianDate {
 
     /// Normalise : jd1 = entier, jd2 ∈ [0, 1)
     JulianDate normalized() const noexcept {
-        double ip; double fp = std::modf(jd1 + jd2, &ip);
+        double i1, i2;
+        double fp = std::modf(jd1, &i1) + std::modf(jd2, &i2);
+        double ip = i1 + i2;
+        if (fp >= 1.0) { ip += 1.0; fp -= 1.0; }
         if (fp < 0.0) { ip -= 1.0; fp += 1.0; }
         return { ip, fp };
     }
@@ -312,15 +315,10 @@ inline JulianDate calendar_to_jd(const CalendarDate& c) {
     if (M <= 2) { Y -= 1; M += 12; }
     int A = Y / 100;
     int B = 2 - A + A / 4;
-    double day_frac = c.day
-                    + c.hour   / 24.0
-                    + c.minute / 1440.0
-                    + c.second / SEC_PER_DAY;
-    double jd = std::floor(365.25  * (Y + 4716))
-              + std::floor(30.6001 * (M + 1))
-              + day_frac + B - 1524.5;
-    double ip; double fp = std::modf(jd, &ip);
-    return { ip, fp };
+    double midnight = std::floor(365.25 * (Y + 4716))
+                    + std::floor(30.6001 * (M + 1))
+                    + c.day + B - 1524.5;
+    return {midnight, (c.hour*3600.0+c.minute*60.0+c.second)/SEC_PER_DAY};
 }
 
 inline JulianDate calendar_to_jd(int year, int month, int day,
@@ -332,25 +330,18 @@ inline JulianDate calendar_to_jd(int year, int month, int day,
  * Algorithme : Meeus, ch. 7.
  */
 inline CalendarDate jd_to_calendar(const JulianDate& jd) {
-    double jd_val = jd.jd1 + jd.jd2 + 0.5;
-    double Z, F;
-    F = std::modf(jd_val, &Z);
+    auto n = JulianDate{jd.jd1, jd.jd2 + 0.5}.normalized();
+    double Z = n.jd1, F = n.jd2;
 
-    double A;
-    if (Z < 2299161.0) {
-        A = Z;
-    } else {
-        double alpha = std::floor((Z - 1867216.25) / 36524.25);
-        A = Z + 1.0 + alpha - std::floor(alpha / 4.0);
-    }
+    double alpha = std::floor((Z - 1867216.25) / 36524.25);
+    double A = Z + 1.0 + alpha - std::floor(alpha / 4.0);
     double B = A + 1524.0;
     double C = std::floor((B - 122.1) / 365.25);
     double D = std::floor(365.25 * C);
     double E = std::floor((B - D) / 30.6001);
 
-    double day_frac = B - D - std::floor(30.6001 * E) + F;
-    int day   = static_cast<int>(day_frac);
-    double tf = (day_frac - day) * SEC_PER_DAY;
+    int day = static_cast<int>(B - D - std::floor(30.6001 * E));
+    double tf = F * SEC_PER_DAY;
 
     int month = (E < 14) ? static_cast<int>(E - 1) : static_cast<int>(E - 13);
     int year  = (month > 2) ? static_cast<int>(C - 4716) : static_cast<int>(C - 4715);
@@ -381,17 +372,61 @@ inline JulianDate mjd_to_jd(const ModifiedJulianDate& mjd) noexcept {
 //  6.1  UTC ↔ TAI
 // ───────────────────────────────────────────────────────────────
 
-inline JulianDate utc_to_tai(const JulianDate& jd_utc) {
-    double ls = leap_seconds(jd_to_mjd(jd_utc).total());
-    return jd_utc.add_seconds(ls);
+// UTC uses quasi-JD: the fractional day spans its actual SI duration.
+// The built-in table supports UTC from 1972 onward.
+inline JulianDate utc_midnight(const JulianDate& jd) {
+    auto n=JulianDate{jd.jd1,jd.jd2+0.5}.normalized();
+    return {n.jd1-0.5,0.0};
 }
-
-inline JulianDate tai_to_utc(const JulianDate& jd_tai) {
-    // La table est indexée en UTC : une itération de correction suffit.
-    double ls = leap_seconds(jd_to_mjd(jd_tai).total() - 37.0 / SEC_PER_DAY);
-    JulianDate jd_utc = jd_tai.add_seconds(-ls);
-    ls = leap_seconds(jd_to_mjd(jd_utc).total());
-    return jd_tai.add_seconds(-ls);
+inline double utc_day_offset(const JulianDate& midnight) {
+    double mjd=jd_to_mjd(midnight).total();
+    if(mjd<41317.0) throw std::invalid_argument("UTC before 1972 is unsupported");
+    return leap_seconds(mjd);
+}
+inline double utc_day_length(const JulianDate& midnight) {
+    return SEC_PER_DAY+utc_day_offset(midnight+1.0)-utc_day_offset(midnight);
+}
+inline JulianDate calendar_to_utc(const CalendarDate& c) {
+    if(c.month<1 || c.month>12 || c.day<1 || c.day>31 ||
+       c.hour<0 || c.hour>23 || c.minute<0 || c.minute>59 ||
+       !std::isfinite(c.second) || c.second<0)
+        throw std::invalid_argument("Invalid UTC calendar");
+    auto midnight=calendar_to_jd(c.year,c.month,c.day);
+    auto check=jd_to_calendar(midnight);
+    if(check.year!=c.year || check.month!=c.month || check.day!=c.day)
+        throw std::invalid_argument("Invalid UTC date");
+    double length=utc_day_length(midnight);
+    double limit=(c.hour==23 && c.minute==59)?60+length-SEC_PER_DAY:60;
+    if(c.second>=limit) throw std::invalid_argument("Invalid UTC second");
+    return {midnight.jd1,(c.hour*3600.0+c.minute*60.0+c.second)/length};
+}
+inline CalendarDate utc_to_calendar(const JulianDate& utc) {
+    auto midnight=utc_midnight(utc);
+    double seconds=utc.diff_seconds(midnight)*utc_day_length(midnight)/SEC_PER_DAY;
+    auto c=jd_to_calendar(midnight);
+    if(seconds>=SEC_PER_DAY) {
+        c.hour=23; c.minute=59; c.second=seconds-86340.0;
+    } else {
+        c.hour=static_cast<int>(seconds/3600);
+        seconds-=c.hour*3600;
+        c.minute=static_cast<int>(seconds/60);
+        c.second=seconds-c.minute*60;
+    }
+    return c;
+}
+inline JulianDate utc_to_tai(const JulianDate& utc) {
+    auto midnight=utc_midnight(utc);
+    double elapsed=utc.diff_seconds(midnight)*utc_day_length(midnight)/SEC_PER_DAY;
+    return midnight.add_seconds(utc_day_offset(midnight)+elapsed);
+}
+inline JulianDate tai_to_utc(const JulianDate& tai) {
+    auto midnight=utc_midnight(tai);
+    auto start=midnight.add_seconds(utc_day_offset(midnight));
+    if(tai.diff_seconds(start)<0) {
+        midnight=utc_midnight(midnight-1.0);
+        start=midnight.add_seconds(utc_day_offset(midnight));
+    }
+    return {midnight.jd1,tai.diff_seconds(start)/utc_day_length(midnight)};
 }
 
 // ───────────────────────────────────────────────────────────────
@@ -668,8 +703,9 @@ inline JulianDate tdb_to_tt(const JulianDate& jd_tdb,
 //   UT1 = UTC + DUT1   (DUT1 publié par l'IERS Bulletin A)
 // ───────────────────────────────────────────────────────────────
 
-inline JulianDate utc_to_ut1(const JulianDate& jd_utc, double dut1_s) noexcept {
-    return jd_utc.add_seconds(dut1_s);
+inline JulianDate utc_to_ut1(const JulianDate& jd_utc, double dut1_s) {
+    auto midnight=utc_midnight(jd_utc);
+    return midnight.add_seconds(jd_utc.diff_seconds(midnight)*utc_day_length(midnight)/SEC_PER_DAY+dut1_s);
 }
 inline JulianDate ut1_to_utc(const JulianDate& jd_ut1, double dut1_s) noexcept {
     return jd_ut1.add_seconds(-dut1_s);
@@ -803,13 +839,16 @@ private:
  */
 class TimePoint {
 public:
+    static TimePoint from_jd_tai(const JulianDate& jd,double dut1=0.0) {
+        return TimePoint(jd,dut1,0,0,0,0,true);
+    }
     // ── Factories ─────────────────────────────────────────────
 
     static TimePoint from_calendar_utc(const CalendarDate& c, double dut1 = 0.0) {
-        return TimePoint(calendar_to_jd(c), dut1);
+        return TimePoint(calendar_to_utc(c), dut1);
     }
     static TimePoint from_calendar_tt(const CalendarDate& c, double dut1 = 0.0) {
-        return TimePoint(tt_to_utc(calendar_to_jd(c)), dut1);
+        return from_jd_tai(tt_to_tai(calendar_to_jd(c)), dut1);
     }
     static TimePoint from_jd_utc(double j1, double j2 = 0.0, double dut1 = 0.0) {
         return TimePoint(JulianDate{j1, j2}, dut1);
@@ -818,10 +857,10 @@ public:
         return TimePoint(jd, dut1);
     }
     static TimePoint from_jd_tt(double j1, double j2 = 0.0, double dut1 = 0.0) {
-        return TimePoint(tt_to_utc(JulianDate{j1, j2}), dut1);
+        return from_jd_tai(tt_to_tai(JulianDate{j1,j2}),dut1);
     }
     static TimePoint from_jd_tt(const JulianDate& jd_tt, double dut1 = 0.0) {
-        return TimePoint(tt_to_utc(jd_tt), dut1);
+        return from_jd_tai(tt_to_tai(jd_tt),dut1);
     }
     static TimePoint from_mjd_utc(double mjd, double dut1 = 0.0) {
         return TimePoint(mjd_to_jd(ModifiedJulianDate{mjd, 0.0}), dut1);
@@ -830,7 +869,7 @@ public:
         return TimePoint(mjd_to_jd(mjd), dut1);
     }
     static TimePoint from_mjd_tt(double mjd, double dut1 = 0.0) {
-        return TimePoint(tt_to_utc(mjd_to_jd(ModifiedJulianDate{mjd, 0.0})), dut1);
+        return from_jd_tai(tt_to_tai(mjd_to_jd(ModifiedJulianDate{mjd,0.0})),dut1);
     }
 
     /**
@@ -866,15 +905,15 @@ public:
 
     // ── Accesseurs d'échelles ─────────────────────────────────
 
-    JulianDate utc() const noexcept { return jd_utc_; }
-    JulianDate ut1() const noexcept { return utc_to_ut1(jd_utc_, dut1_); }
-    JulianDate tai() const noexcept { return utc_to_tai(jd_utc_); }
-    JulianDate tt()  const noexcept { return utc_to_tt(jd_utc_); }
+    JulianDate utc() const { return tai_to_utc(jd_tai_); }
+    JulianDate ut1() const { return utc_to_ut1(utc(), dut1_); }
+    JulianDate tai() const noexcept { return jd_tai_; }
+    JulianDate tt()  const noexcept { return tai_to_tt(jd_tai_); }
     JulianDate tcg() const noexcept { return tt_to_tcg(tt()); }
     JulianDate tcb() const noexcept { return tt_to_tcb(tt()); }
     JulianDate tdb() const noexcept { return tt_to_tdb(tt(), ut_, elong_, u_, v_); }
 
-    ModifiedJulianDate mjd_utc() const noexcept { return jd_to_mjd(jd_utc_); }
+    ModifiedJulianDate mjd_utc() const { return jd_to_mjd(utc()); }
     ModifiedJulianDate mjd_tt()  const noexcept { return jd_to_mjd(tt()); }
     ModifiedJulianDate mjd_tai() const noexcept { return jd_to_mjd(tai()); }
 ModifiedJulianDate mjd_tdb() const noexcept {
@@ -884,7 +923,7 @@ ModifiedJulianDate mjd_tdb() const noexcept {
 ModifiedJulianDate mjd_tcb() const noexcept {
     return jd_to_mjd(tcb());
 }
-    CalendarDate calendar_utc() const { return jd_to_calendar(jd_utc_); }
+    CalendarDate calendar_utc() const { return utc_to_calendar(utc()); }
     CalendarDate calendar_tt()  const { return jd_to_calendar(tt()); }
     CalendarDate calendar_ut1() const { return jd_to_calendar(ut1()); }
     CalendarDate calendar_tai() const { return jd_to_calendar(tai()); }
@@ -906,15 +945,15 @@ ModifiedJulianDate mjd_tcb() const noexcept {
     // ── Arithmétique ──────────────────────────────────────────
 
     TimePoint operator+(const DeltaTime& dt) const noexcept {
-        return TimePoint(jd_utc_.add_seconds(dt.seconds()), dut1_,
-                         ut_, elong_, u_, v_);
+        return TimePoint(jd_tai_.add_seconds(dt.seconds()), dut1_,
+                         ut_, elong_, u_, v_, true);
     }
     TimePoint operator-(const DeltaTime& dt) const noexcept {
-        return TimePoint(jd_utc_.add_seconds(-dt.seconds()), dut1_,
-                         ut_, elong_, u_, v_);
+        return TimePoint(jd_tai_.add_seconds(-dt.seconds()), dut1_,
+                         ut_, elong_, u_, v_, true);
     }
     DeltaTime operator-(const TimePoint& other) const noexcept {
-        return DeltaTime::from_seconds(jd_utc_.diff_seconds(other.jd_utc_));
+        return DeltaTime::from_seconds(jd_tai_.diff_seconds(other.jd_tai_));
     }
 
     // ── Affichage ─────────────────────────────────────────────
@@ -954,11 +993,11 @@ ModifiedJulianDate mjd_tcb() const noexcept {
 private:
     explicit TimePoint(const JulianDate& jd_utc, double dut1,
                        double ut = 0.0, double elong = 0.0,
-                       double u  = 0.0, double v     = 0.0)
-        : jd_utc_(jd_utc), dut1_(dut1),
+                       double u  = 0.0, double v     = 0.0, bool is_tai=false)
+        : jd_tai_(is_tai ? jd_utc : utc_to_tai(jd_utc)), dut1_(dut1),
           ut_(ut), elong_(elong), u_(u), v_(v) {}
 
-    JulianDate jd_utc_;
+    JulianDate jd_tai_;
     double dut1_  = 0.0;  ///< UT1 − UTC (IERS Bulletin A)
     double ut_    = 0.0;  ///< UT1 − J2000 (jours), pour TDB
     double elong_ = 0.0;  ///< longitude observateur (rad)
