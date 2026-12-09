@@ -107,6 +107,7 @@
 #include <memory>
 #include <vector>
 #include <istream>
+#include <iterator>
 #include <utility>
 #include <cassert>
 #include <cmath>
@@ -950,8 +951,11 @@ public:
         };
         auto it=std::lower_bound(rows_.begin(),rows_.end(),tai,
             [&](const auto& row,const JulianDate& t){return epoch(row).diff_seconds(t)<0;});
-        if(it==rows_.end()) throw std::out_of_range("EOP epoch after table");
-        if(epoch(*it).diff_seconds(tai)==0) return it->second;
+        if(it==rows_.end()) {
+            if(std::abs(epoch(rows_.back()).diff_seconds(tai))<1e-10) return rows_.back().second;
+            throw std::out_of_range("EOP epoch after table");
+        }
+        if(std::abs(epoch(*it).diff_seconds(tai))<1e-10) return it->second;
         if(it==rows_.begin()) throw std::out_of_range("EOP epoch before table");
         auto prev=std::prev(it);
         double span=epoch(*it).diff_seconds(epoch(*prev));
@@ -972,6 +976,12 @@ struct TimeContext {
 
 class TimePoint {
 public:
+    static TimePoint from_jd_tt(const JulianDate& jd, TimeContext context) {
+        return from_jd_tai(tt_to_tai(jd),std::move(context));
+    }
+    static TimePoint from_mjd_utc(const ModifiedJulianDate& mjd, TimeContext context) {
+        return from_jd_utc(mjd_to_jd(mjd),std::move(context));
+    }
     static TimePoint from_jd_tai(const JulianDate& jd, TimeContext context) {
         auto t=from_jd_tai(jd);
         t.context_=std::move(context);
