@@ -68,5 +68,5 @@ vcpkg_installed/
 Testing/
 .cache/
 
-.CMakeUserPresets.json
+**/CMakeUserPresets.json
 .vsconan/
