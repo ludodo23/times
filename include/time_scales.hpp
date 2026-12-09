@@ -333,7 +333,8 @@ inline JulianDate calendar_to_jd(int year, int month, int day,
  * Algorithme : Meeus, ch. 7.
  */
 inline CalendarDate jd_to_calendar(const JulianDate& jd) {
-    auto n = JulianDate{jd.jd1, jd.jd2 + 0.5}.normalized();
+    // Shift the large component, not the small fractional offset.
+    auto n = JulianDate{jd.jd1 + 0.5, jd.jd2}.normalized();
     double Z = n.jd1, F = n.jd2;
 
     double alpha = std::floor((Z - 1867216.25) / 36524.25);
@@ -378,7 +379,7 @@ inline JulianDate mjd_to_jd(const ModifiedJulianDate& mjd) noexcept {
 // UTC uses quasi-JD: the fractional day spans its actual SI duration.
 // The built-in table supports UTC from 1972 onward.
 inline JulianDate utc_midnight(const JulianDate& jd) {
-    auto n=JulianDate{jd.jd1,jd.jd2+0.5}.normalized();
+    auto n=JulianDate{jd.jd1+0.5,jd.jd2}.normalized();
     return {n.jd1-0.5,0.0};
 }
 inline double utc_day_offset(const JulianDate& midnight) {
